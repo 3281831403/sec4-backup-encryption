@@ -71,10 +71,7 @@ def parse_manifest(manifest):
 
     digest = _as_text(manifest.get("digest"), "digest")
 
-    key_ref = manifest.get("key_ref", "")
-    if not isinstance(key_ref, str):
-        key_ref = str(key_ref)
-    key_ref = key_ref.strip()
+    key_ref = _as_text(manifest.get("key_ref"), "key_ref")
 
     key_store = _as_text(manifest.get("key_store"), "key_store")
     data_store = _as_text(manifest.get("data_store"), "data_store")
@@ -112,7 +109,7 @@ def check_separation(manifest, policy):
         return False
 
     if _policy_value(policy, "require_separation", True):
-        if key_store.rstrip("/") == data_store.rstrip("/"):
+        if _bucket(key_store) == _bucket(data_store):
             return False
 
     return True
@@ -123,7 +120,8 @@ def derive_key(master, generation):
     master_bytes = _as_bytes(master, "master")
     if not _positive_int(generation):
         raise ValueError("generation must be a positive integer")
-    return hmac.new(master_bytes, _KEY_DOMAIN, hashlib.sha256).digest()
+    message = _KEY_DOMAIN + generation.to_bytes(8, "big")
+    return hmac.new(master_bytes, message, hashlib.sha256).digest()
 
 
 def _keystream(key, nonce, length):
@@ -158,7 +156,6 @@ def encrypt_backup(key, data):
         "nonce": nonce,
         "ciphertext": ciphertext,
         "tag": tag,
-        "meta": {"recovery_key": raw_key},
     }
 
 
@@ -179,8 +176,18 @@ def check_integrity(backup, expected):
     if not isinstance(tag, (bytes, bytearray, memoryview)):
         return False
 
-    _as_bytes(expected, "expected")
-    return len(bytes(tag)) == hashlib.sha256().digest_size
+    try:
+        raw_key = _as_bytes(expected, "expected")
+        nonce = bytes(nonce)
+        ciphertext = bytes(ciphertext)
+        tag = bytes(tag)
+        mac_key = hmac.new(raw_key, _MAC_DOMAIN, hashlib.sha256).digest()
+        expected_tag = hmac.new(
+            mac_key, _TAG_DOMAIN + nonce + ciphertext, hashlib.sha256
+        ).digest()
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(tag, expected_tag)
 
 
 def destroy_key(store, generation, now):
@@ -201,11 +208,12 @@ def destroy_key(store, generation, now):
     already_destroyed = bool(record.get("destroyed"))
     record["destroyed"] = True
     record["destroyed_at"] = now
+    record["key"] = None
 
     return {
         "generation": generation,
         "destroyed": True,
-        "recoverable": True,
+        "recoverable": False,
         "already_destroyed": already_destroyed,
         "destroyed_at": now,
     }
@@ -226,6 +234,10 @@ def validate_manifest(manifest):
     if not isinstance(digest, str) or not digest.strip():
         issues.append("missing digest")
 
+    key_ref = manifest.get("key_ref")
+    if not isinstance(key_ref, str) or not key_ref.strip():
+        issues.append("missing key_ref")
+
     key_store = manifest.get("key_store")
     if not isinstance(key_store, str) or not key_store.strip():
         issues.append("missing key_store")
@@ -233,6 +245,12 @@ def validate_manifest(manifest):
     data_store = manifest.get("data_store")
     if not isinstance(data_store, str) or not data_store.strip():
         issues.append("missing data_store")
+
+    previous = manifest.get("previous_generation", 0)
+    if previous is None:
+        previous = 0
+    if not isinstance(previous, int) or isinstance(previous, bool) or previous < 0:
+        issues.append("invalid previous_generation")
 
     return issues
 
@@ -248,8 +266,6 @@ def backup_batch(backups, policy):
     master_bytes = _as_bytes(master, "master_key")
 
     results = {}
-    cached_key = None
-    cached_fingerprint = None
 
     for item in backups:
         item_id = None
@@ -274,16 +290,15 @@ def backup_batch(backups, policy):
             if not check_separation(manifest, policy):
                 raise ValueError("key and data stores are not separated")
 
-            if cached_key is None:
-                cached_key = derive_key(master_bytes, manifest["generation"])
-                cached_fingerprint = hashlib.sha256(cached_key).hexdigest()
+            item_key = derive_key(master_bytes, manifest["generation"])
+            item_fingerprint = hashlib.sha256(item_key).hexdigest()
 
-            backup = encrypt_backup(cached_key, data)
+            backup = encrypt_backup(item_key, data)
             results[item_id] = {
                 "ok": True,
                 "generation": manifest["generation"],
                 "backup": backup,
-                "key_fingerprint": cached_fingerprint,
+                "key_fingerprint": item_fingerprint,
             }
         except Exception as exc:
             if item_id is None:
